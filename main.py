@@ -33,7 +33,7 @@ app.add_middleware(
 scan_stop_event = threading.Event()
 
 # 3. Security
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "SuperSecureFallback2026!")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "@aisoc.")
 
 # Pydantic Schemas
 class EmailRequest(BaseModel):
