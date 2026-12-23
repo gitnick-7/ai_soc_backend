@@ -13,10 +13,10 @@ from pydantic import BaseModel
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials
 
-# Import your LangGraph engine
-from graph import app_engine
+# Import your LangGraph engine and shared paths
+from graph import app_engine, BASE_DIR, DB_PATH
 
-load_dotenv()
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 app = FastAPI(title="AI-SOC Triage Backend")
 
@@ -45,10 +45,13 @@ class EmailRequest(BaseModel):
 # GMAIL API SERVICE
 # ==========================================
 def get_gmail_service():
-    if os.path.exists('token.json'):
-        creds = Credentials.from_authorized_user_file('token.json', ['https://www.googleapis.com/auth/gmail.readonly'])
+    token_path = os.path.join(BASE_DIR, 'token.json')
+    if os.path.exists(token_path):
+        creds = Credentials.from_authorized_user_file(token_path, ['https://www.googleapis.com/auth/gmail.readonly'])
     else:
         token_content = os.getenv("TOKEN_JSON_CONTENT")
+        if not token_content:
+            raise ValueError("Neither token.json nor TOKEN_JSON_CONTENT is configured.")
         token_dict = json.loads(token_content)
         creds = Credentials.from_authorized_user_info(token_dict, ['https://www.googleapis.com/auth/gmail.readonly'])
     
@@ -58,7 +61,7 @@ def get_gmail_service():
 # DATABASE INIT
 # ==========================================
 def init_db():
-    conn = sqlite3.connect('/tmp/soc_system.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute('''CREATE TABLE IF NOT EXISTS specialists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT NOT NULL, specialization TEXT NOT NULL)''')
     cursor.execute('''CREATE TABLE IF NOT EXISTS employees (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, department TEXT NOT NULL, app_password TEXT NOT NULL)''')
@@ -83,7 +86,7 @@ def login(password: str):
 
 @app.get("/specialists")
 def get_specialists():
-    conn = sqlite3.connect('/tmp/soc_system.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM specialists")
     rows = cursor.fetchall()
@@ -92,7 +95,7 @@ def get_specialists():
 
 @app.post("/specialists")
 def add_specialist(name: str, email: str, specialization: str):
-    conn = sqlite3.connect('/tmp/soc_system.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("INSERT INTO specialists (name, email, specialization) VALUES (?, ?, ?)", (name, email, specialization))
     conn.commit()
@@ -101,7 +104,7 @@ def add_specialist(name: str, email: str, specialization: str):
 
 @app.delete("/specialists/{spec_id}")
 def delete_specialist(spec_id: int):
-    conn = sqlite3.connect('/tmp/soc_system.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("DELETE FROM specialists WHERE id = ?", (spec_id,))
     conn.commit()
@@ -110,7 +113,7 @@ def delete_specialist(spec_id: int):
 
 @app.get("/employees")
 def get_employees():
-    conn = sqlite3.connect('/tmp/soc_system.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT id, name, email, department, app_password FROM employees")
     rows = cursor.fetchall()
@@ -119,7 +122,7 @@ def get_employees():
 
 @app.post("/employees")
 def add_employee(name: str, email: str, department: str, app_password: str):
-    conn = sqlite3.connect('/tmp/soc_system.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     try:
         cursor.execute("INSERT INTO employees (name, email, department, app_password) VALUES (?, ?, ?, ?)", (name, email, department, app_password))
@@ -132,7 +135,7 @@ def add_employee(name: str, email: str, department: str, app_password: str):
 
 @app.delete("/employees/{emp_id}")
 def delete_employee(emp_id: int):
-    conn = sqlite3.connect('/tmp/soc_system.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("DELETE FROM employees WHERE id = ?", (emp_id,))
     conn.commit()
@@ -141,8 +144,11 @@ def delete_employee(emp_id: int):
 
 @app.post("/triage")
 def triage_email(request: EmailRequest):
-    final_state = app_engine.invoke({"sender": request.sender, "subject": request.subject, "body": request.body})
-    return final_state
+    try:
+        final_state = app_engine.invoke({"sender": request.sender, "subject": request.subject, "body": request.body})
+        return final_state
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Triage failed: {str(e)}")
 
 @app.post("/stop-scan")
 def stop_scan():
@@ -186,22 +192,26 @@ def scan_inbox():
             {"sender": "unknown@hacker.ru", "subject": "Invoice Attached", "body": "Please find the attached invoice_PDF.exe for your recent purchase."}
         ]
         
-        for mock_mail in mock_emails:
-            if scan_stop_event.is_set():
-                return {"status": "aborted", "message": "Scan aborted by operator."}
-            
-            final_state = app_engine.invoke({
-                "sender": mock_mail["sender"], 
-                "subject": mock_mail["subject"], 
-                "body": mock_mail["body"]
-            })
-            processed_count += 1
-            if final_state and final_state.get("threat_category") != "Safe/Spam":
-                threats_found += 1
-            time.sleep(1.5)
+        try:
+            for mock_mail in mock_emails:
+                if scan_stop_event.is_set():
+                    return {"status": "aborted", "message": "Scan aborted by operator."}
+                
+                final_state = app_engine.invoke({
+                    "sender": mock_mail["sender"], 
+                    "subject": mock_mail["subject"], 
+                    "body": mock_mail["body"]
+                })
+                processed_count += 1
+                if final_state and final_state.get("threat_category") != "Safe/Spam":
+                    threats_found += 1
+                time.sleep(1.5)
 
-        msg = f"API Simulated Sandbox Mode Active. Processed {processed_count} emails. Threats mitigated: {threats_found}"
-        return {"status": "success", "message": msg}
+            msg = f"API Simulated Sandbox Mode Active. Processed {processed_count} emails. Threats mitigated: {threats_found}"
+            return {"status": "success", "message": msg}
+        except Exception as fallback_err:
+            print(f"Simulation Sandbox Failed: {fallback_err}")
+            raise HTTPException(status_code=500, detail=f"Scan engine failed: {str(fallback_err)}")
 
 # ==========================================
 # EXECUTION BLOCK (Always at the bottom)

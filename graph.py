@@ -11,8 +11,15 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, END
 
-# Load environment variables
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Load environment variables from backend/.env if present
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+# Use /tmp on Render (ephemeral Linux filesystem), and backend/soc_system.db locally
+DB_PATH = os.getenv("DB_PATH") or (
+    "/tmp/soc_system.db" if os.getenv("RENDER") else os.path.join(BASE_DIR, "soc_system.db")
+)
 
 # 1. Define the State
 class ThreatState(TypedDict):
@@ -26,12 +33,22 @@ class ThreatState(TypedDict):
     victim_email: str       
     victim_password: str
 
-# Initialize the LLM
-llm = ChatGroq(
-    model="llama-3.1-8b-instant",
-    temperature=0,
-    api_key=os.getenv("GROQ_API_KEY")
-)
+_llm = None
+
+
+def get_llm():
+    """Lazily initialize the Groq LLM client so missing keys report per-request instead of blocking startup."""
+    global _llm
+    if _llm is None:
+        api_key = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise ValueError("GROQ_API_KEY environment variable is not set. Add it to backend/.env.")
+        _llm = ChatGroq(
+            model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
+            temperature=0,
+            api_key=api_key
+        )
+    return _llm
 
 # 2. The AI Analyzer Node with Multi-Tier Checklists
 def analyze_threat(state: ThreatState):
@@ -72,7 +89,7 @@ def analyze_threat(state: ThreatState):
         "reasoning": "<Provide 1 concise sentence detailing the precise forensic check. If Safe/Spam, explicitly specify whether it is 'Benign Marketing/Spam' or 'Safe Internal Communication'>"
     }"""
 
-    response = llm.invoke([
+    response = get_llm().invoke([
         SystemMessage(content=system_prompt),
         HumanMessage(content=f"Sender: {sender}\nSubject: {subject}\nBody: {body}")
     ])
@@ -110,8 +127,7 @@ def assign_specialist(state: ThreatState):
         print(f"⚠️ [SYSTEM OVERRIDE] AI signature drift found: '{category}'. Overwriting destination parameters to Malware Payload.")
         category = "Malware Payload"
         
-    # FIX: Using /tmp/ for Render deployment
-    conn = sqlite3.connect('/tmp/soc_system.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT name, email FROM specialists WHERE specialization = ?", (category,))
     result = cursor.fetchone()
@@ -169,14 +185,17 @@ def forward_alert_email(state: ThreatState):
     create_message = {'raw': encoded_message}
 
     try:
-        # Load credentials from Render Environment Variable
-        token_content = os.getenv("TOKEN_JSON_CONTENT")
-        if not token_content:
-            print("⚠️ [API FAIL] TOKEN_JSON_CONTENT environment variable is missing.")
-            return state
-            
-        token_dict = json.loads(token_content)
-        creds = Credentials.from_authorized_user_info(token_dict)
+        token_path = os.path.join(BASE_DIR, "token.json")
+        if os.path.exists(token_path):
+            creds = Credentials.from_authorized_user_file(token_path)
+        else:
+            # Load credentials from Render Environment Variable
+            token_content = os.getenv("TOKEN_JSON_CONTENT")
+            if not token_content:
+                print("⚠️ [API FAIL] Neither token.json nor TOKEN_JSON_CONTENT is available.")
+                return state
+            token_dict = json.loads(token_content)
+            creds = Credentials.from_authorized_user_info(token_dict)
         
         # Connect to Gmail API (Operates on Port 443 - Bypasses Firewall!)
         service = build('gmail', 'v1', credentials=creds)
